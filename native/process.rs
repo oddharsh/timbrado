@@ -6,6 +6,7 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -159,25 +160,25 @@ pub fn measure(spec: &CommandSpec, protocol: Protocol) -> Measurement {
         let stderr = child.stderr.take().unwrap();
         let out_reader = thread::spawn(move || capture(stdout));
         let err_reader = thread::spawn(move || capture(stderr));
-        let mut timed_out = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if started.elapsed() < Duration::from_millis(spec.timeout_ms) => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Ok(None) => {
-                    timed_out = true;
-                    kill_group(pid);
-                    break child.wait();
-                }
-                Err(error) => {
-                    kill_group(pid);
-                    let _ = child.wait();
-                    break Err(error);
-                }
+        // Block on the child and let a watchdog enforce the deadline. Polling
+        // try_wait every 5ms added up to 5ms to every elapsedMs, which on a
+        // probe that takes 1ms is most of the number (measured 2026-12-08).
+        let (exited, exit_seen) = mpsc::channel::<()>();
+        let budget = Duration::from_millis(spec.timeout_ms).saturating_sub(started.elapsed());
+        let watchdog = thread::spawn(move || {
+            // Dropping `exited` wakes this at once as Disconnected.
+            let fired = matches!(
+                exit_seen.recv_timeout(budget),
+                Err(RecvTimeoutError::Timeout)
+            );
+            if fired {
+                kill_group(pid);
             }
-        };
+            fired
+        });
+        let status = child.wait();
+        drop(exited);
+        let timed_out = watchdog.join().map_err(|_| "timeout watchdog panicked")?;
         kill_group(pid);
         let (stdout, out_cut) = out_reader
             .join()
